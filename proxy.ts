@@ -9,7 +9,8 @@ export async function proxy(request: NextRequest) {
   if (pathname.startsWith('/api')) {
     const clientKey = `${getClientIp(request)}:${pathname.split('/')[2] || 'root'}`;
     const isSensitive = pathname.includes('/auth/login') || pathname.includes('/presign');
-    const limit = isSensitive ? 40 : 120; // 40 req/min for auth/presign, 120 req/min for standard data APIs
+    const isUpload = pathname === '/api/uploads/presign' || pathname === '/api/uploads/session';
+    const limit = isUpload ? 240 : isSensitive ? 40 : 120;
     const rate = checkRateLimit(clientKey, limit, 60 * 1000);
 
     if (!rate.allowed) {

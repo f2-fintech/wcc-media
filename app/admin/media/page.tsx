@@ -5,6 +5,8 @@ import { useSearchParams } from 'next/navigation';
 import Link from 'next/link';
 import { formatFileSize } from '@/lib/utils';
 import SearchableSelect from '@/components/admin/SearchableSelect';
+import MediaImage from '@/components/MediaImage';
+import { useDebounce } from '@/lib/useDebounce';
 
 interface Event { _id: string; name: string; }
 interface Edition { _id: string; name: string; }
@@ -17,6 +19,7 @@ interface MediaItem {
   size: number;
   mimeType: string;
   thumbnailUrl?: string;
+  viewUrl?: string;
   createdAt: string;
   attendeeId: { _id?: string; name: string; email: string } | null;
   editionId: { name: string } | null;
@@ -37,12 +40,15 @@ function MediaPageInner() {
   const [filterEdition, setFilterEdition] = useState('');
   const [filterAttendee, setFilterAttendee] = useState(urlAttendeeId);
   const [filterType, setFilterType] = useState('');
+  const [filename, setFilename] = useState('');
+  const filenameSearch = useDebounce(filename);
 
   const [media, setMedia] = useState<MediaItem[]>([]);
   const [pagination, setPagination] = useState<Pagination>({ page: 1, limit: 24, total: 0, pages: 0 });
   const [loading, setLoading] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState('');
   const [previewMedia, setPreviewMedia] = useState<MediaItem | null>(null);
 
   // Move to Folder modal states
@@ -117,6 +123,7 @@ function MediaPageInner() {
     if (filterEdition) params.set('editionId', filterEdition);
     if (filterAttendee) params.set('attendeeId', filterAttendee);
     if (filterType) params.set('type', filterType);
+    if (filenameSearch) params.set('search', filenameSearch);
 
     try {
       const res = await fetch(`/api/media?${params}`);
@@ -125,7 +132,7 @@ function MediaPageInner() {
       setPagination(data.pagination || { page: 1, limit: 24, total: 0, pages: 0 });
     } catch { }
     finally { setLoading(false); }
-  }, [filterEvent, filterEdition, filterAttendee, filterType]);
+  }, [filterEvent, filterEdition, filterAttendee, filterType, filenameSearch]);
 
   useEffect(() => { loadMedia(1); }, [loadMedia]);
 
@@ -145,20 +152,41 @@ function MediaPageInner() {
     if (selected.size === 0) return;
     if (!confirm(`Delete ${selected.size} selected item(s)? This cannot be undone.`)) return;
     setDeleting(true);
-    await fetch('/api/media/bulk-delete', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ids: Array.from(selected) }),
-    });
-    setSelected(new Set());
-    loadMedia(pagination.page);
-    setDeleting(false);
+    setDeleteError('');
+    const ids = [...selected];
+    const remaining = new Set(ids);
+    try {
+      for (let offset = 0; offset < ids.length; offset += 50) {
+        const batch = ids.slice(offset, offset + 50);
+        const response = await fetch('/api/media/bulk-delete', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ids: batch }),
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'Delete request failed.');
+        const failed = new Set<string>(result.failedIds);
+        for (const id of batch) if (!failed.has(id)) remaining.delete(id);
+      }
+    } catch (error) {
+      console.error('Bulk delete request failed', error);
+    } finally {
+      setSelected(remaining);
+      if (remaining.size) setDeleteError(`${remaining.size} item(s) could not be confirmed deleted. Retry the selected items.`);
+      await loadMedia(Math.min(pagination.page, Math.max(1, Math.ceil((pagination.total - ids.length + remaining.size) / pagination.limit))));
+      setDeleting(false);
+    }
   }
 
   async function handleDelete(id: string) {
     if (!confirm('Delete this media item?')) return;
-    await fetch(`/api/media/${id}`, { method: 'DELETE' });
-    loadMedia(pagination.page);
+    setDeleteError('');
+    try {
+      const response = await fetch(`/api/media/${id}`, { method: 'DELETE' });
+      if (!response.ok) throw new Error('Could not delete this media. Try again.');
+      await loadMedia(pagination.page);
+    } catch (error) {
+      setDeleteError(error instanceof Error ? error.message : 'Could not delete this media.');
+    }
   }
 
   async function handleView(item: MediaItem) {
@@ -381,6 +409,7 @@ function MediaPageInner() {
       </div>
 
       <div className="admin-content">
+        {deleteError && <p className="error-text" role="alert">{deleteError}</p>}
         {moveSuccessMsg && (
           <div style={{
             marginBottom: 20,
@@ -522,6 +551,12 @@ function MediaPageInner() {
                 />
               </div>
 
+              <div style={{ minWidth: 150, flex: '1 1 150px' }}>
+                <label className="form-label" htmlFor="media-filename">Filename</label>
+                <input id="media-filename" className="form-input" type="search" value={filename}
+                  placeholder="Search filenames" onChange={event => setFilename(event.target.value)} />
+              </div>
+
               <div style={{ marginLeft: 'auto', display: 'flex', gap: 8, paddingBottom: 2 }}>
                 <button className="btn btn-outline btn-sm" onClick={selectAll}>Select All</button>
                 <button
@@ -532,6 +567,7 @@ function MediaPageInner() {
                     setFilterAttendee('');
                     setFilterEdition('');
                     setFilterType('');
+                    setFilename('');
                   }}
                 >
                   Reset
@@ -606,13 +642,8 @@ function MediaPageInner() {
                     style={{ position: 'relative', width: '100%', height: '100%', background: 'var(--color-near-black)', cursor: 'pointer' }}
                     onClick={() => setPreviewMedia(item)}
                   >
-                    <video
-                      src={item.thumbnailUrl}
-                      style={{ width: '100%', height: '100%', objectFit: 'cover', opacity: 0.6 }}
-                      preload="metadata"
-                      muted
-                      playsInline
-                    />
+                    <MediaImage src={item.thumbnailUrl} alt="" loading="lazy"
+                      style={{ width: '100%', height: '100%', objectFit: 'cover', opacity: 0.6 }} />
                     <div style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                       <div style={{ width: 40, height: 40, background: 'rgba(255,255,255,0.2)', borderRadius: '50%', display: 'flex', alignItems: 'center', justifyContent: 'center', backdropFilter: 'blur(4px)' }}>
                         <svg width="20" height="20" viewBox="0 0 24 24" fill="white">
@@ -622,9 +653,10 @@ function MediaPageInner() {
                     </div>
                   </div>
                 ) : item.thumbnailUrl ? (
-                  <img
+                  <MediaImage
                     src={item.thumbnailUrl}
                     alt={item.originalFileName}
+                    loading="lazy"
                     style={{ width: '100%', height: '100%', objectFit: 'cover' }}
                     onClick={() => setPreviewMedia(item)}
                   />
@@ -716,9 +748,10 @@ function MediaPageInner() {
           <button className="lightbox-close" onClick={() => setPreviewMedia(null)}>✕</button>
           <div onClick={e => e.stopPropagation()}>
             {previewMedia.type === 'video' ? (
-              <video src={previewMedia.thumbnailUrl} controls style={{ maxWidth: '90vw', maxHeight: '80vh', borderRadius: 8 }} />
+              <video src={previewMedia.viewUrl} controls style={{ maxWidth: '90vw', maxHeight: '80vh', borderRadius: 8 }} />
             ) : (
-              <img src={previewMedia.thumbnailUrl} alt={previewMedia.originalFileName} className="lightbox-img" />
+              <MediaImage src={previewMedia.viewUrl || previewMedia.thumbnailUrl}
+                alt={previewMedia.originalFileName} className="lightbox-img" />
             )}
             <p style={{ textAlign: 'center', color: 'rgba(255,255,255,0.6)', fontFamily: 'var(--font-ui)', fontSize: '0.8rem', marginTop: 12 }}>
               {previewMedia.attendeeId?.name ? `📁 ${previewMedia.attendeeId.name} · ` : ''}{previewMedia.originalFileName} · {formatFileSize(previewMedia.size)}

@@ -5,6 +5,8 @@ import { useSearchParams } from 'next/navigation';
 import Link from 'next/link';
 import { formatFileSize } from '@/lib/utils';
 import SearchableSelect from '@/components/admin/SearchableSelect';
+import { createUploader, forgetUploads, recentUploads, runUploadWorkers, saveUploads } from '@/lib/uploads/client';
+import { uploadFormat, type UploadTarget } from '@/lib/uploads/protocol';
 
 interface Event {
   _id: string;
@@ -14,6 +16,7 @@ interface Event {
 interface Edition {
   _id: string;
   name: string;
+  status: string;
 }
 
 interface ExistingFolder {
@@ -25,11 +28,16 @@ interface ExistingFolder {
 }
 
 interface FileEntry {
-  file: File;
-  status: 'pending' | 'uploading' | 'done' | 'error';
+  id: string;
+  name: string;
+  type: string;
+  size: number;
+  lastModified: number;
+  file?: File;
+  target?: UploadTarget;
+  status: 'pending' | 'uploading' | 'confirming' | 'done' | 'error' | 'reselect';
   progress: number;
   error?: string;
-  mediaId?: string;
 }
 
 function MediaUploadInner() {
@@ -57,10 +65,26 @@ function MediaUploadInner() {
   const [uploading, setUploading] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [error, setError] = useState('');
-  const [successCount, setSuccessCount] = useState(0);
-  const [lastUploadedFolderId, setLastUploadedFolderId] = useState('');
+  const [lastDestination, setLastDestination] = useState<UploadTarget>();
   const [loadingFolders, setLoadingFolders] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const uploadController = useRef<AbortController | null>(null);
+  const folderRequest = useRef<AbortController | null>(null);
+  const waitingFiles = files.filter(entry => entry.file && (entry.status === 'pending' || entry.status === 'error'));
+  const needsTarget = waitingFiles.some(entry => !entry.target);
+  const failedCount = waitingFiles.filter(entry => entry.status === 'error').length;
+  const reselectCount = files.filter(entry => entry.status === 'reselect').length;
+  const successCount = files.filter(entry => entry.status === 'done').length;
+
+  useEffect(() => {
+    const saved = recentUploads();
+    if (saved.length) {
+      // Browser storage is available only after the upload screen mounts.
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setFiles(saved.map(item => ({ ...item, status: 'reselect', progress: 0 })));
+    }
+    return () => uploadController.current?.abort();
+  }, []);
 
   // Fetch all events on mount for autocomplete
   useEffect(() => {
@@ -77,15 +101,18 @@ function MediaUploadInner() {
 
   // Fetch existing folders when event or edition changes (all=true for dropdown autocomplete)
   const loadFolders = useCallback((eventId: string, editionId: string) => {
-    if (!eventId || !editionId) {
-      setExistingFolders([]);
-      setSelectedFolderId('');
-      return;
-    }
+    if (!eventId || !editionId) return;
+    folderRequest.current?.abort();
+    const controller = new AbortController();
+    folderRequest.current = controller;
     setLoadingFolders(true);
-    fetch(`/api/attendees?eventId=${eventId}&editionId=${editionId}&all=true`)
-      .then(r => r.json())
+    fetch(`/api/attendees?eventId=${eventId}&editionId=${editionId}&all=true`, { signal: controller.signal })
+      .then(response => {
+        if (!response.ok) throw new Error('Could not load folders.');
+        return response.json();
+      })
       .then(data => {
+        if (controller.signal.aborted) return;
         const folders: ExistingFolder[] = data.attendees || [];
         setExistingFolders(folders);
 
@@ -100,41 +127,50 @@ function MediaUploadInner() {
           setFolderMode('new');
         }
       })
-      .catch(() => {})
-      .finally(() => setLoadingFolders(false));
+      .catch(() => {
+        if (!controller.signal.aborted) setError('Could not load folders. Check the connection and reselect the edition.');
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoadingFolders(false);
+      });
   }, [urlFolderId]);
 
   // Load editions when selectedEvent changes
   useEffect(() => {
-    if (!selectedEvent) {
-      setEditions([]);
-      setSelectedEdition('');
-      return;
-    }
-
-    fetch(`/api/editions?eventId=${selectedEvent}&all=true`)
-      .then(r => r.json())
+    if (!selectedEvent) return;
+    const controller = new AbortController();
+    fetch(`/api/editions?eventId=${selectedEvent}&all=true`, { signal: controller.signal })
+      .then(response => {
+        if (!response.ok) throw new Error('Could not load editions.');
+        return response.json();
+      })
       .then(data => {
-        const active = (data.editions || []).filter((e: any) => e.status === 'active');
+        if (controller.signal.aborted) return;
+        const listed: Edition[] = data.editions || [];
+        const active = listed.filter(edition => edition.status === 'active');
         setEditions(active);
-        if (urlEditionId && active.some((e: any) => e._id === urlEditionId)) {
+        if (urlEditionId && active.some(edition => edition._id === urlEditionId)) {
           setSelectedEdition(urlEditionId);
         } else if (active.length > 0) {
           setSelectedEdition(active[0]._id);
         } else {
           setSelectedEdition('');
         }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setError('Could not load editions. Check the connection and reselect the event.');
       });
+    return () => controller.abort();
   }, [selectedEvent, urlEditionId]);
 
   // Load folders when selectedEvent or selectedEdition changes
   useEffect(() => {
-    if (selectedEvent && selectedEdition) {
-      loadFolders(selectedEvent, selectedEdition);
-    } else {
-      setExistingFolders([]);
-      setSelectedFolderId('');
-    }
+    if (!selectedEvent || !selectedEdition) return;
+    const timer = setTimeout(() => loadFolders(selectedEvent, selectedEdition), 0);
+    return () => {
+      clearTimeout(timer);
+      folderRequest.current?.abort();
+    };
   }, [selectedEvent, selectedEdition, loadFolders]);
 
   const activeSelectedFolder = useMemo(() => {
@@ -142,170 +178,109 @@ function MediaUploadInner() {
   }, [existingFolders, selectedFolderId]);
 
   function addFiles(newFiles: FileList | null) {
-    if (!newFiles) return;
-    const entries: FileEntry[] = Array.from(newFiles).map(f => ({
-      file: f,
-      status: 'pending',
-      progress: 0,
+    if (!newFiles || uploadController.current) return;
+    const selected = Array.from(newFiles).map(file => ({
+      id: crypto.randomUUID(), file, name: file.name, size: file.size, type: file.type,
+      lastModified: file.lastModified,
     }));
-    setFiles(prev => [...prev, ...entries]);
+    setFiles(previous => {
+      const next = [...previous];
+      for (const entry of selected) {
+        const restore = next.findIndex(item => item.status === 'reselect' && item.name === entry.name
+          && item.size === entry.size && item.lastModified === entry.lastModified && item.type === entry.type);
+        if (restore >= 0) {
+          next[restore] = { ...next[restore], file: entry.file, status: 'pending' };
+          continue;
+        }
+        const format = uploadFormat(entry.name, entry.type, entry.size);
+        next.push('error' in format
+          ? { ...entry, file: undefined, status: 'error', progress: 0, error: format.error }
+          : { ...entry, status: 'pending', progress: 0 });
+      }
+      return next;
+    });
   }
 
-  async function handleUpload() {
+  function updateFile(id: string, changes: Partial<FileEntry>) {
+    setFiles(previous => previous.map(item => item.id === id ? { ...item, ...changes } : item));
+  }
+
+  async function handleUpload(only?: string, failedOnly = false) {
+    if (uploadController.current) return;
+    const entries = waitingFiles.filter(item => (!only || item.id === only) && (!failedOnly || item.status === 'error'));
+    if (!entries.length) return;
+    const needsDestination = entries.some(item => !item.target);
+    if (needsDestination && (!selectedEvent || !selectedEdition || (folderMode === 'existing' && !selectedFolderId))) {
+      setError('Select an event, edition and folder for new files.');
+      return;
+    }
+    if (needsDestination && folderMode === 'new' && !newFolderName.trim()) {
+      setError('Enter a name for the new folder.');
+      return;
+    }
+
+    const controller = new AbortController();
+    uploadController.current = controller;
     setError('');
-    if (!selectedEvent || !selectedEdition) {
-      setError('Please select an event and edition.');
-      return;
-    }
-
-    let targetAttendeeId = '';
-
-    if (folderMode === 'existing') {
-      if (!selectedFolderId) {
-        setError('Please select an existing folder to upload into.');
-        return;
-      }
-      targetAttendeeId = selectedFolderId;
-    } else {
-      if (!newFolderName.trim()) {
-        setError('Folder name is required for creating a new folder.');
-        return;
-      }
-    }
-
-    if (files.length === 0) {
-      setError('Select at least one file to upload.');
-      return;
-    }
-    if (files.every(f => f.status === 'done')) {
-      setError('All files are already uploaded. Add new files or clear the list.');
-      return;
-    }
-
     setUploading(true);
-    let successCnt = 0;
-
     try {
-      if (folderMode === 'new') {
-        const attendeeRes = await fetch('/api/attendees', {
+      let target: UploadTarget = { eventId: selectedEvent, editionId: selectedEdition, attendeeId: selectedFolderId };
+      if (needsDestination && folderMode === 'new') {
+        const response = await fetch('/api/attendees', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            eventId: selectedEvent,
-            editionId: selectedEdition,
-            name: newFolderName.trim(),
-            email: newFolderEmail.trim(),
-            downloadPin: newFolderPin.trim(),
+            eventId: selectedEvent, editionId: selectedEdition, name: newFolderName.trim(),
+            email: newFolderEmail.trim(), downloadPin: newFolderPin.trim(),
           }),
+          signal: controller.signal,
         });
-        const attendeeData = await attendeeRes.json();
-        if (!attendeeRes.ok) {
-          setError(attendeeData.error || 'Failed to create folder.');
-          setUploading(false);
-          return;
-        }
-        targetAttendeeId = attendeeData.attendee._id;
-      }
-
-      setLastUploadedFolderId(targetAttendeeId);
-
-      const pendingFiles = files.filter(f => f.status === 'pending');
-      const presignRes = await fetch('/api/uploads/presign', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          eventId: selectedEvent,
-          editionId: selectedEdition,
-          attendeeId: targetAttendeeId,
-          files: pendingFiles.map(f => ({
-            name: f.file.name,
-            type: f.file.type,
-            size: f.file.size,
-          })),
-        }),
-      });
-
-      const presignData = await presignRes.json();
-      if (!presignRes.ok) {
-        setError(presignData.error || 'Failed to get upload URLs.');
-        setUploading(false);
-        return;
-      }
-
-      await Promise.allSettled(
-        presignData.results.map(async (result: any) => {
-          const fileIdx = files.findIndex(f => f.status === 'pending' && f.file.name === result.name);
-          if (fileIdx === -1) return;
-
-          if (!result.success) {
-            setFiles(prev => {
-              const next = [...prev];
-              next[fileIdx] = { ...next[fileIdx], status: 'error', error: result.error };
-              return next;
-            });
-            return;
-          }
-
-          setFiles(prev => {
-            const next = [...prev];
-            next[fileIdx] = { ...next[fileIdx], status: 'uploading' };
-            return next;
-          });
-
-          try {
-            const xhr = new XMLHttpRequest();
-            await new Promise<void>((resolve, reject) => {
-              xhr.open('PUT', result.presignedUrl);
-              xhr.setRequestHeader('Content-Type', files[fileIdx].file.type);
-              xhr.upload.onprogress = (e) => {
-                if (e.lengthComputable) {
-                  const pct = Math.round((e.loaded / e.total) * 100);
-                  setFiles(prev => {
-                    const next = [...prev];
-                    next[fileIdx] = { ...next[fileIdx], progress: pct };
-                    return next;
-                  });
-                }
-              };
-              xhr.onload = () => {
-                if (xhr.status === 200) {
-                  setFiles(prev => {
-                    const next = [...prev];
-                    next[fileIdx] = { ...next[fileIdx], status: 'done', progress: 100 };
-                    return next;
-                  });
-                  successCnt++;
-                  resolve();
-                } else {
-                  reject(new Error(`Upload failed: ${xhr.status}`));
-                }
-              };
-              xhr.onerror = () => reject(new Error('Network error'));
-              xhr.send(files[fileIdx].file);
-            });
-          } catch (err: any) {
-            setFiles(prev => {
-              const next = [...prev];
-              next[fileIdx] = { ...next[fileIdx], status: 'error', error: err.message };
-              return next;
-            });
-          }
-        })
-      );
-
-      setSuccessCount(prev => prev + successCnt);
-      loadFolders(selectedEvent, selectedEdition);
-
-      if (folderMode === 'new' && targetAttendeeId) {
-        setSelectedFolderId(targetAttendeeId);
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || 'Failed to create folder.');
+        target = { ...target, attendeeId: data.attendee._id };
+        setSelectedFolderId(target.attendeeId);
         setFolderMode('existing');
         setNewFolderName('');
         setNewFolderEmail('');
         setNewFolderPin('');
       }
-    } catch {
-      setError('Upload failed. Please check your network and try again.');
+
+      const assigned = entries.map(item => ({ ...item, target: item.target ?? target, recover: Boolean(item.target) }));
+      saveUploads(assigned.map(({ id, name, type, size, lastModified, target }) => ({
+        id, name, type, size, lastModified, target,
+      })));
+      const destinations = new Map(assigned.map(item => [item.id, item.target]));
+      setFiles(previous => previous.map(item => {
+        const destination = destinations.get(item.id);
+        return destination ? { ...item, target: destination, status: 'pending', error: undefined } : item;
+      }));
+      const upload = createUploader(controller.signal);
+      await runUploadWorkers(assigned, async entry => {
+        if (!entry.file || controller.signal.aborted) return;
+        updateFile(entry.id, { status: 'uploading', progress: 0 });
+        let previousPercent = 0;
+        try {
+          await upload({ id: entry.id, file: entry.file, target: entry.target, recover: entry.recover }, percent => {
+            if (percent === previousPercent) return;
+            previousPercent = percent;
+            updateFile(entry.id, { progress: percent });
+          }, () => updateFile(entry.id, { status: 'confirming', progress: 99 }));
+          forgetUploads([entry.id]);
+          updateFile(entry.id, { status: 'done', progress: 100, file: undefined });
+          setLastDestination(entry.target);
+        } catch (error) {
+          if (controller.signal.aborted) {
+            updateFile(entry.id, { status: 'pending' });
+            return;
+          }
+          updateFile(entry.id, { status: 'error', error: error instanceof Error ? error.message : 'Upload failed.' });
+        }
+      });
+      if (!controller.signal.aborted) loadFolders(selectedEvent, selectedEdition);
+    } catch (error) {
+      if (!controller.signal.aborted) setError(error instanceof Error ? error.message : 'Could not start uploads.');
     } finally {
+      uploadController.current = null;
       setUploading(false);
     }
   }
@@ -316,8 +291,10 @@ function MediaUploadInner() {
     addFiles(e.dataTransfer.files);
   }
 
-  function removeFile(idx: number) {
-    setFiles(prev => prev.filter((_, i) => i !== idx));
+  function removeFiles(ids: string[]) {
+    forgetUploads(ids);
+    const removed = new Set(ids);
+    setFiles(previous => previous.filter(item => !removed.has(item.id)));
   }
 
   return (
@@ -357,9 +334,15 @@ function MediaUploadInner() {
                   <SearchableSelect
                     id="upload-event"
                     value={selectedEvent}
+                    disabled={uploading}
                     onChange={val => {
+                      if (val === selectedEvent) return;
                       setSelectedEvent(val);
+                      setEditions([]);
+                      setSelectedEdition('');
+                      setExistingFolders([]);
                       setSelectedFolderId('');
+                      setLoadingFolders(false);
                     }}
                     placeholder="Select an Event..."
                     searchPlaceholder="Search event by name..."
@@ -377,12 +360,15 @@ function MediaUploadInner() {
                     id="upload-edition"
                     value={selectedEdition}
                     onChange={val => {
+                      if (val === selectedEdition) return;
                       setSelectedEdition(val);
+                      setExistingFolders([]);
                       setSelectedFolderId('');
+                      setLoadingFolders(false);
                     }}
                     placeholder={editions.length === 0 ? 'No editions available' : 'Select an Edition...'}
                     searchPlaceholder="Search editions..."
-                    disabled={editions.length === 0}
+                    disabled={uploading || editions.length === 0}
                     options={editions.map(ed => ({
                       value: ed._id,
                       label: ed.name,
@@ -448,6 +434,7 @@ function MediaUploadInner() {
                           <SearchableSelect
                             id="select-existing-folder"
                             value={selectedFolderId}
+                            disabled={uploading}
                             onChange={val => setSelectedFolderId(val)}
                             placeholder="-- Type or choose an existing folder --"
                             searchPlaceholder="Type folder name or email..."
@@ -581,7 +568,11 @@ function MediaUploadInner() {
                   multiple
                   accept="image/jpeg,image/png,image/webp,image/heic,video/mp4,video/mov,video/quicktime,video/avi,video/webm"
                   style={{ display: 'none' }}
-                  onChange={(e) => addFiles(e.target.files)}
+                  disabled={uploading}
+                  onChange={event => {
+                    addFiles(event.target.files);
+                    event.target.value = '';
+                  }}
                 />
               </div>
 
@@ -597,27 +588,32 @@ function MediaUploadInner() {
                         type="button"
                         className="btn btn-ghost btn-sm"
                         style={{ fontSize: '0.75rem', padding: '2px 8px' }}
-                        onClick={() => setFiles([])}
+                        onClick={() => removeFiles(files.map(file => file.id))}
                       >
                         Clear All
                       </button>
                     )}
                   </div>
+                  {reselectCount > 0 && (
+                    <p style={{ padding: '10px 14px' }}>
+                      Reselect the original files for {reselectCount} saved uploads, then select Upload Files to resume.
+                    </p>
+                  )}
                   <div style={{ maxHeight: 280, overflowY: 'auto' }}>
                     {files.map((f, idx) => (
-                      <div key={idx} style={{
+                      <div key={f.id} style={{
                         display: 'flex', alignItems: 'center', gap: 12, padding: '10px 14px',
                         borderBottom: idx < files.length - 1 ? '1px solid var(--color-cream)' : 'none',
                         background: f.status === 'done' ? '#f0faf4' : f.status === 'error' ? '#fef2f2' : 'white',
                       }}>
                         <div style={{ flex: 1, minWidth: 0 }}>
                           <p style={{ fontFamily: 'var(--font-ui)', fontSize: '0.85rem', fontWeight: 500, color: 'var(--color-charcoal)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                            {f.file.name}
+                            {f.name}
                           </p>
                           <p style={{ fontSize: '0.75rem', color: 'var(--color-dark-grey)' }}>
-                            {formatFileSize(f.file.size)} · {f.file.type || 'file'}
+                            {formatFileSize(f.size)} · {f.type || 'file'}
                           </p>
-                          {f.status === 'uploading' && (
+                          {(f.status === 'uploading' || f.status === 'confirming') && (
                             <div className="progress-bar" style={{ marginTop: 6 }}>
                               <div className="progress-bar-fill" style={{ width: `${f.progress}%` }} />
                             </div>
@@ -631,10 +627,14 @@ function MediaUploadInner() {
                           color: f.status === 'done' ? 'var(--color-success)' : f.status === 'error' ? 'var(--color-error)' : f.status === 'uploading' ? 'var(--color-accent)' : 'var(--color-dark-grey)',
                           whiteSpace: 'nowrap',
                         }}>
-                          {f.status === 'done' ? '✓ Uploaded' : f.status === 'error' ? '✗ Error' : f.status === 'uploading' ? `${f.progress}%` : 'Ready'}
+                          {{ pending: 'Ready', uploading: `${f.progress}%`, confirming: 'Verifying',
+                            done: '✓ Uploaded', error: '✗ Failed', reselect: 'Reselect file' }[f.status]}
                         </span>
-                        {f.status !== 'uploading' && (
-                          <button className="btn btn-ghost btn-icon" onClick={() => removeFile(idx)} style={{ flexShrink: 0, color: 'var(--color-dark-grey)' }}>✕</button>
+                        {!uploading && f.status === 'error' && f.file && (
+                          <button type="button" className="btn btn-outline btn-sm" onClick={() => handleUpload(f.id)}>Retry</button>
+                        )}
+                        {!uploading && (
+                          <button type="button" className="btn btn-ghost btn-icon" aria-label={`Remove ${f.name}`} onClick={() => removeFiles([f.id])}>✕</button>
                         )}
                       </div>
                     ))}
@@ -656,11 +656,11 @@ function MediaUploadInner() {
                   alignItems: 'center',
                 }}>
                   <p style={{ margin: 0, fontFamily: 'var(--font-ui)', fontSize: '0.85rem', color: 'var(--color-success)', fontWeight: 500 }}>
-                    ✓ {successCount} file(s) added successfully into the folder!
+                    ✓ {successCount} of {files.length} files verified
                   </p>
-                  {lastUploadedFolderId && (
+                  {lastDestination && (
                     <Link
-                      href={`/admin/media?eventId=${selectedEvent}&attendeeId=${lastUploadedFolderId}`}
+                      href={`/admin/media?eventId=${lastDestination.eventId}&editionId=${lastDestination.editionId}&attendeeId=${lastDestination.attendeeId}`}
                       className="btn btn-sm btn-outline"
                       style={{ fontSize: '0.75rem' }}
                     >
@@ -675,25 +675,24 @@ function MediaUploadInner() {
                 <button
                   id="upload-btn"
                   className="btn btn-accent btn-lg"
-                  onClick={handleUpload}
+                  onClick={() => handleUpload()}
                   disabled={
                     uploading ||
-                    files.filter(f => f.status === 'pending').length === 0 ||
-                    (folderMode === 'existing' && !selectedFolderId) ||
-                    (folderMode === 'new' && !newFolderName.trim())
+                    waitingFiles.length === 0 ||
+                    (needsTarget && (!selectedEvent || !selectedEdition ||
+                      (folderMode === 'existing' ? !selectedFolderId : !newFolderName.trim())))
                   }
                 >
-                  {uploading
-                    ? 'Uploading Files to S3...'
-                    : `Upload ${files.filter(f => f.status === 'pending').length} File(s) to ${
-                        folderMode === 'existing'
-                          ? activeSelectedFolder ? `"${activeSelectedFolder.name}"` : 'Selected Folder'
-                          : newFolderName.trim() ? `"${newFolderName.trim()}"` : 'New Folder'
-                      }`}
+                  {uploading ? 'Uploading and verifying…' : `Upload ${waitingFiles.length} file(s)`}
                 </button>
 
-                {files.length > 0 && !uploading && (
-                  <button className="btn btn-outline" onClick={() => setFiles([])}>Clear Files</button>
+                {uploading && (
+                  <button type="button" className="btn btn-outline" onClick={() => uploadController.current?.abort()}>Pause Uploads</button>
+                )}
+                {!uploading && failedCount > 0 && (
+                  <button type="button" className="btn btn-outline" onClick={() => handleUpload(undefined, true)}>
+                    Retry Failed ({failedCount})
+                  </button>
                 )}
               </div>
             </div>

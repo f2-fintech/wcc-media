@@ -5,6 +5,8 @@ import Edition from '@/models/Edition';
 import Attendee from '@/models/Attendee';
 import Media from '@/models/Media';
 import { getPresignedDownloadUrl } from '@/lib/s3/s3.service';
+import { mediaAssets } from '@/lib/media/assets';
+import { isObjectIdOrHexString } from 'mongoose';
 
 // GET /api/public/gallery/[eventSlug]?editionId=xxx&attendeeId=xxx&type=photo|video&page=1&limit=24
 export async function GET(
@@ -18,8 +20,11 @@ export async function GET(
   const requestedEdition = searchParams.get('editionId') || searchParams.get('edition');
   const attendeeId = searchParams.get('attendeeId');
   const type = searchParams.get('type');
-  const page = Math.max(1, parseInt(searchParams.get('page') || '1'));
-  const limit = Math.min(1000, parseInt(searchParams.get('limit') || '24'));
+    const page = Math.max(1, parseInt(searchParams.get('page') || '1', 10) || 1);
+    const limit = Math.max(1, Math.min(48, parseInt(searchParams.get('limit') || '24', 10) || 24));
+    if (attendeeId && !isObjectIdOrHexString(attendeeId)) {
+      return NextResponse.json({ error: 'Invalid album.' }, { status: 400 });
+    }
 
   try {
     const event = await Event.findOne({
@@ -92,14 +97,14 @@ export async function GET(
     }
 
     // 5. Query media, attendees, and counts in parallel
-    const [attendees, mediaItems, counts] = await Promise.all([
+    const [attendees, mediaItems, counts, filteredCount] = await Promise.all([
       Attendee.find(attendeeQuery)
-        .select('_id name')
+        .select('_id name downloadPin')
         .sort({ name: 1 })
         .lean(),
       Media.find(query)
-        .select('_id type originalFileName mimeType thumbnailKey s3Key createdAt')
-        .sort({ createdAt: -1 })
+        .select('_id type originalFileName mimeType thumbnailKey s3Key s3Bucket attendeeId createdAt')
+        .sort({ createdAt: -1, _id: -1 })
         .skip((page - 1) * limit)
         .limit(limit)
         .lean(),
@@ -107,6 +112,7 @@ export async function GET(
         { $match: countQuery },
         { $group: { _id: '$type', count: { $sum: 1 } } },
       ]),
+      attendeeId || query.type ? Media.countDocuments(query) : undefined,
     ]);
 
     let totalPhotos = 0;
@@ -115,20 +121,18 @@ export async function GET(
       if (c._id === 'photo') totalPhotos = c.count;
       if (c._id === 'video') totalVideos = c.count;
     }
-    const total = totalPhotos + totalVideos;
+    const total = filteredCount ?? totalPhotos + totalVideos;
+    const publicAlbums = new Set(attendees.filter(album => !album.downloadPin).map(album => String(album._id)));
 
     // Generate presigned thumbnail URLs
     const mediaWithUrls = await Promise.all(
       mediaItems.map(async (item) => {
-        const thumbnailUrl = item.thumbnailKey
-          ? await getPresignedDownloadUrl(item.thumbnailKey, 3600)
-          : await getPresignedDownloadUrl(item.s3Key, 3600);
         return {
           _id: item._id,
           type: item.type,
           originalFileName: item.originalFileName,
           mimeType: item.mimeType,
-          thumbnailUrl,
+          ...await mediaAssets(item, publicAlbums.has(String(item.attendeeId))),
           createdAt: item.createdAt,
         };
       })
@@ -138,9 +142,9 @@ export async function GET(
     let desktopBannerUrl = null;
     let mobileBannerUrl = null;
     const desktopS3Key =
-      (currentEdition as any)?.desktopBanner?.s3Key || event.desktopBanner?.s3Key;
+      currentEdition?.desktopBanner?.s3Key || event.desktopBanner?.s3Key;
     const mobileS3Key =
-      (currentEdition as any)?.mobileBanner?.s3Key || event.mobileBanner?.s3Key;
+      currentEdition?.mobileBanner?.s3Key || event.mobileBanner?.s3Key;
 
     if (desktopS3Key) {
       desktopBannerUrl = await getPresignedDownloadUrl(desktopS3Key, 3600);
@@ -168,7 +172,7 @@ export async function GET(
               slug: currentEdition.slug,
             }
           : null,
-        attendees,
+        attendees: attendees.map(({ _id, name }) => ({ _id, name })),
         totalPhotos,
         totalVideos,
         media: mediaWithUrls,
@@ -176,7 +180,7 @@ export async function GET(
       },
       {
         headers: {
-          'Cache-Control': 'public, s-maxage=30, stale-while-revalidate=120',
+          'Cache-Control': 'private, no-store',
         },
       }
     );

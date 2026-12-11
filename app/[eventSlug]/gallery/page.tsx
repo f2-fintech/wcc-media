@@ -1,9 +1,11 @@
 'use client';
 
 import { useEffect, useState, useCallback, useRef } from 'react';
-import { useParams, useRouter, useSearchParams } from 'next/navigation';
+import { useParams, useSearchParams } from 'next/navigation';
 import Link from 'next/link';
-import JSZip from 'jszip';
+import MediaImage from '@/components/MediaImage';
+import MediaPreview from '@/components/MediaPreview';
+import { downloadLink, fetchMediaLink } from '@/lib/media/download-client';
 import { ChevronDown, Check, Layers } from 'lucide-react';
 import { startTopProgress } from '@/components/TopProgressBar';
 
@@ -11,7 +13,8 @@ interface Attendee { _id: string; name: string; }
 interface MediaItem {
   _id: string;
   type: 'photo' | 'video';
-  thumbnailUrl: string;
+  thumbnailUrl?: string;
+  viewUrl?: string;
   originalFileName: string;
   mimeType: string;
 }
@@ -33,7 +36,6 @@ interface EventData {
 
 export default function GalleryPage() {
   const params = useParams();
-  const router = useRouter();
   const searchParams = useSearchParams();
   const eventSlug = params.eventSlug as string;
 
@@ -114,19 +116,27 @@ export default function GalleryPage() {
         setMedia(prev => [...prev, ...(data.media || [])]);
       }
       setHasMore(pageNum < data.pagination.pages);
-    } catch (err: any) {
-      if (err?.name === 'AbortError') return;
+    } catch {
+      if (controller.signal.aborted) return;
       setError('Failed to load gallery.');
     } finally {
-      setLoading(false);
-      setLoadingMore(false);
+      if (!controller.signal.aborted) {
+        setLoading(false);
+        setLoadingMore(false);
+      }
     }
   }, [eventSlug]);
 
   useEffect(() => {
-    setPage(1);
-    setMedia([]);
-    load(1, selectedAttendee, selectedEditionId);
+    const timer = setTimeout(() => {
+      setPage(1);
+      setMedia([]);
+      void load(1, selectedAttendee, selectedEditionId);
+    }, 0);
+    return () => {
+      clearTimeout(timer);
+      abortControllerRef.current?.abort();
+    };
   }, [selectedAttendee, selectedEditionId, load]);
 
   function handleSelectEdition(ed: EditionItem) {
@@ -154,132 +164,84 @@ export default function GalleryPage() {
     load(next, selectedAttendee, selectedEditionId, true);
   }
 
-  function handleDownload(item: MediaItem) {
-    if (!item || !item._id) return;
+  async function handleDownload(item: MediaItem) {
     setDownloadingId(item._id);
-
-    // Direct download via dedicated same-origin streaming route with Content-Disposition: attachment
-    // Bypasses browser CORS and forces immediate direct download into Downloads folder without opening in new tab
-    const downloadUrl = `/api/public/gallery/download?mediaId=${encodeURIComponent(item._id)}`;
-
-    const a = document.createElement('a');
-    a.style.display = 'none';
-    a.href = downloadUrl;
-    a.setAttribute('download', item.originalFileName || 'image.jpeg');
-    document.body.appendChild(a);
-    a.click();
-
-    setTimeout(() => {
-      document.body.removeChild(a);
+    try {
+      const url = await fetchMediaLink(item._id);
+      if (url) downloadLink(url);
+    } catch (error) {
+      alert(error instanceof Error ? error.message : 'Could not prepare download.');
+    } finally {
       setDownloadingId(null);
-    }, 1500);
-  }
-
-  async function handleDownloadZipClick() {
-    if (!selectedAttendee) return;
-    setDownloadingZip(true);
-    try {
-      const res = await fetch(`/api/public/gallery/${eventSlug}/verify-pin`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pin: '', attendeeId: selectedAttendee })
-      });
-      const data = await res.json();
-      if (res.ok) {
-        startZipDownload();
-      } else if (res.status === 401) {
-        setShowPinModal(true);
-        setDownloadingZip(false);
-      } else {
-        alert(data.error || 'Failed to verify PIN status.');
-        setDownloadingZip(false);
-      }
-    } catch {
-      alert('Network error verifying PIN.');
-      setDownloadingZip(false);
     }
   }
 
-  async function submitPin(e: React.FormEvent) {
-    e.preventDefault();
+  async function downloadAlbum(pin?: string) {
+    if (!selectedAttendee || downloadingZip) return;
+    setDownloadingZip(true);
     setPinError('');
+    const endpoint = `/api/public/gallery/${eventSlug}/archive`;
     try {
-      const res = await fetch(`/api/public/gallery/${eventSlug}/verify-pin`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pin: pinInput, attendeeId: selectedAttendee })
+      const response = await fetch(endpoint, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ attendeeId: selectedAttendee, pin }),
       });
-      const data = await res.json();
-      if (res.ok) {
-        setShowPinModal(false);
-        setPinInput('');
-        startZipDownload();
-      } else {
-        setPinError(data.error || 'Incorrect PIN.');
+      const data = await response.json();
+      if (response.status === 401 && data.pinRequired) {
+        setShowPinModal(true);
+        if (pin) setPinError(data.error);
+        return;
       }
-    } catch {
-      setPinError('Network error.');
-    }
-  }
+      if (!response.ok) throw new Error(data.error || 'Could not prepare ZIP.');
+      setShowPinModal(false);
+      setPinInput('');
+      setDownloadProgress(0);
 
-  async function startZipDownload() {
-    setDownloadingZip(true);
-    setDownloadProgress(0);
-    try {
-      const params = new URLSearchParams({ attendeeId: selectedAttendee, limit: '1000' });
-      const apiRes = await fetch(`/api/public/gallery/${eventSlug}?${params}`);
-      const apiData = await apiRes.json();
-      const allMedia: MediaItem[] = apiData.media || [];
-
-      if (allMedia.length === 0) {
-        alert('No media found to download.');
-        setDownloadingZip(false);
-        setDownloadProgress(null);
+      if (data.files) {
+        const { default: JSZip } = await import('jszip');
+        const zip = new JSZip();
+        const originals: { name: string; url: string }[] = data.files;
+        for (let start = 0; start < originals.length; start += 4) {
+          const entries = await Promise.all(originals.slice(start, start + 4).map(async file => {
+            const response = await fetch(file.url);
+            if (!response.ok) throw new Error(`Could not download ${file.name} for the ZIP.`);
+            return { name: file.name, data: await response.blob() };
+          }));
+          for (const entry of entries) zip.file(entry.name, entry.data);
+          setDownloadProgress(Math.min(90, 90 * (start + entries.length) / originals.length));
+        }
+        const blob = await zip.generateAsync({ type: 'blob', compression: 'STORE' });
+        const url = URL.createObjectURL(blob);
+        downloadLink(url, data.filename);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
         return;
       }
 
-      const zip = new JSZip();
-      let loaded = 0;
-      const total = allMedia.length;
-      
-      const promises = allMedia.map(async (item, i) => {
-        try {
-          const res = await fetch(item.thumbnailUrl, { cache: 'no-store' });
-          if (!res.ok) throw new Error(`Failed to fetch ${item.originalFileName}`);
-          const blob = await res.blob();
-          
-          const ext = item.originalFileName.split('.').pop() || '';
-          const base = item.originalFileName.replace(`.${ext}`, '');
-          const filename = `${base}_${i + 1}.${ext}`;
-          
-          zip.file(filename, blob);
-        } catch (e) {
-          console.error('Error fetching file for ZIP:', e);
-        } finally {
-          loaded++;
-          setDownloadProgress((loaded / total) * 50);
+      const deadline = Date.now() + 15 * 60_000;
+      while (Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 4000));
+        const statusResponse = await fetch(`${endpoint}?id=${encodeURIComponent(data.id)}`, { cache: 'no-store' });
+        if (statusResponse.status === 429 || statusResponse.status >= 500) continue;
+        const status = await statusResponse.json();
+        if (!statusResponse.ok || status.state === 'failed') throw new Error(status.error || 'The ZIP could not be built.');
+        if (status.state === 'ready') {
+          downloadLink(status.url);
+          return;
         }
-      });
-      
-      await Promise.all(promises);
-      
-      const zipBlob = await zip.generateAsync({ type: 'blob' }, (metadata) => {
-        setDownloadProgress(50 + (metadata.percent / 2));
-      });
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(zipBlob);
-      const attendeeName = attendees.find(att => att._id === selectedAttendee)?.name || 'attendee';
-      a.download = `${attendeeName.replace(/[^a-z0-9]/gi, '_').toLowerCase()}_media.zip`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(a.href);
-    } catch (e) {
-      alert('Failed to generate ZIP file.');
+        if (typeof status.progress === 'number') setDownloadProgress(status.progress);
+      }
+      throw new Error('The ZIP is still being prepared. Select Download Folder ZIP again to check it.');
+    } catch (error) {
+      alert(error instanceof Error ? error.message : 'Could not prepare ZIP.');
     } finally {
       setDownloadingZip(false);
-      setTimeout(() => setDownloadProgress(null), 1000);
+      setDownloadProgress(null);
     }
+  }
+
+  function submitPin(event: React.FormEvent) {
+    event.preventDefault();
+    void downloadAlbum(pinInput);
   }
 
   if (error) {
@@ -530,7 +492,7 @@ export default function GalleryPage() {
             {selectedAttendee && media.length > 0 && (
               <button
                 className="gallery-bar-action-btn"
-                onClick={handleDownloadZipClick}
+                onClick={() => void downloadAlbum()}
                 disabled={downloadingZip}
                 style={{ background: 'var(--color-charcoal)', color: 'white', borderColor: 'var(--color-charcoal)', position: 'relative', overflow: 'hidden' }}
               >
@@ -538,7 +500,7 @@ export default function GalleryPage() {
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                     <path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4M7 10l5 5 5-5M12 15V3"/>
                   </svg>
-                  {downloadProgress !== null ? `Loading ${Math.round(downloadProgress)}%` : downloadingZip ? 'Checking...' : 'Download Folder ZIP'}
+                  {downloadProgress !== null ? `Loading ${Math.round(downloadProgress)}%` : downloadingZip ? 'Preparing ZIP…' : 'Download Folder ZIP'}
                 </div>
                 {downloadProgress !== null && (
                   <div style={{ position: 'absolute', left: 0, top: 0, bottom: 0, width: `${downloadProgress}%`, background: 'rgba(255,255,255,0.2)', zIndex: 0, transition: 'width 0.2s' }} />
@@ -584,7 +546,7 @@ export default function GalleryPage() {
                 key={i}
                 className="skeleton"
                 style={{
-                  height: `${200 + Math.random() * 150}px`,
+                  aspectRatio: '4/3',
                   marginBottom: 4,
                   breakInside: 'avoid',
                 }}
@@ -612,15 +574,8 @@ export default function GalleryPage() {
               >
                 {item.type === 'video' ? (
                   <div style={{ position: 'relative', aspectRatio: '16/9', background: 'var(--color-near-black)' }}>
-                    {item.thumbnailUrl && (
-                      <video
-                        src={item.thumbnailUrl}
-                        style={{ width: '100%', height: '100%', objectFit: 'cover', opacity: 0.6 }}
-                        preload="metadata"
-                        muted
-                        playsInline
-                      />
-                    )}
+                    <MediaImage src={item.thumbnailUrl} alt="" loading="lazy"
+                      style={{ width: '100%', height: '100%', objectFit: 'cover', opacity: 0.6 }} />
                     <div style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                       <div style={{ width: 48, height: 48, background: 'rgba(255,255,255,0.2)', borderRadius: '50%', display: 'flex', alignItems: 'center', justifyContent: 'center', backdropFilter: 'blur(4px)' }}>
                         <svg width="20" height="20" viewBox="0 0 24 24" fill="white">
@@ -630,12 +585,10 @@ export default function GalleryPage() {
                     </div>
                   </div>
                 ) : (
-                  <img
-                    src={item.thumbnailUrl}
-                    alt={item.originalFileName}
-                    loading="lazy"
-                    style={{ width: '100%', display: 'block' }}
-                  />
+                  <div style={{ aspectRatio: '4/3', background: 'var(--color-cream)' }}>
+                    <MediaImage src={item.thumbnailUrl} alt={item.originalFileName} loading="lazy"
+                      style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} />
+                  </div>
                 )}
                 <div className="gallery-item-overlay">
                   <button
@@ -751,21 +704,10 @@ export default function GalleryPage() {
               maxWidth: '92vw',
             }}
           >
-            {media[lightboxIdx].type === 'video' ? (
-              <video
-                src={media[lightboxIdx].thumbnailUrl}
-                controls
-                autoPlay
-                style={{ maxWidth: '90vw', maxHeight: '72vh', borderRadius: 8 }}
-              />
-            ) : (
-              <img
-                src={media[lightboxIdx].thumbnailUrl}
-                alt={media[lightboxIdx].originalFileName}
-                className="lightbox-img"
-                style={{ maxHeight: '72vh' }}
-              />
-            )}
+            <MediaPreview key={media[lightboxIdx]._id} id={media[lightboxIdx]._id}
+              type={media[lightboxIdx].type} url={media[lightboxIdx].viewUrl}
+              name={media[lightboxIdx].originalFileName}
+              style={{ maxWidth: '90vw', maxHeight: '72vh', borderRadius: 8 }} />
 
             {/* Direct Download Button in Image View */}
             <button
@@ -838,7 +780,7 @@ export default function GalleryPage() {
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
                   <button type="button" className="btn btn-outline" onClick={() => setShowPinModal(false)}>Cancel</button>
-                  <button type="submit" className="btn btn-accent" disabled={!pinInput}>Confirm</button>
+                  <button type="submit" className="btn btn-accent" disabled={!pinInput || downloadingZip}>Confirm</button>
                 </div>
               </form>
             </div>

@@ -3,12 +3,15 @@
 import { useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import Link from 'next/link';
+import MediaImage from '@/components/MediaImage';
+import MediaPreview from '@/components/MediaPreview';
+import { downloadLink, fetchMediaLink } from '@/lib/media/download-client';
 
 interface MediaItem {
   _id: string;
   type: 'photo' | 'video';
-  viewUrl: string;
-  thumbnailUrl: string;
+  viewUrl?: string;
+  thumbnailUrl?: string;
   originalFileName: string;
   size: number;
   createdAt: string;
@@ -18,6 +21,8 @@ interface AttendeeResult {
   found: boolean;
   attendee?: { name: string };
   media: MediaItem[];
+  counts?: Record<'photo' | 'video', number>;
+  next?: string | null;
 }
 
 function formatFileSize(bytes: number): string {
@@ -40,10 +45,9 @@ export default function MyPhotosPage() {
   const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
 
-  async function handleLookup(e: React.FormEvent) {
-    e.preventDefault();
+  async function lookup(nextFilter: typeof filter, before?: string) {
+    if (loading) return;
     setError('');
-    setResult(null);
 
     if (!name.trim()) {
       setError('Please enter your name.');
@@ -55,37 +59,37 @@ export default function MyPhotosPage() {
       const res = await fetch('/api/attendees/lookup', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: name.trim(), eventSlug }),
+        body: JSON.stringify({ name: name.trim(), eventSlug, filter: nextFilter, before }),
       });
       const data = await res.json();
       if (!res.ok) { setError(data.error || 'Lookup failed.'); return; }
-      setResult(data);
+      setFilter(nextFilter);
+      setResult(previous => before && previous
+        ? { ...previous, next: data.next, media: [...previous.media, ...data.media] }
+        : data);
     } catch { setError('Network error. Please try again.'); }
     finally { setLoading(false); }
   }
 
-  function handleDownload(item: MediaItem) {
-    if (!item || !item._id) return;
-    setDownloadingId(item._id);
-
-    // Direct download via dedicated same-origin streaming route with Content-Disposition: attachment
-    // Bypasses browser CORS and forces immediate direct download into Downloads folder without opening in new tab
-    const downloadUrl = `/api/public/gallery/download?mediaId=${encodeURIComponent(item._id)}`;
-
-    const a = document.createElement('a');
-    a.style.display = 'none';
-    a.href = downloadUrl;
-    a.setAttribute('download', item.originalFileName || 'image.jpeg');
-    document.body.appendChild(a);
-    a.click();
-
-    setTimeout(() => {
-      document.body.removeChild(a);
-      setDownloadingId(null);
-    }, 1500);
+  function handleLookup(event: React.FormEvent) {
+    event.preventDefault();
+    void lookup('all');
   }
 
-  const filteredMedia = result?.media?.filter(m => filter === 'all' || m.type === filter) || [];
+  async function handleDownload(item: MediaItem) {
+    setDownloadingId(item._id);
+    try {
+      const url = await fetchMediaLink(item._id);
+      if (url) downloadLink(url);
+    } catch (error) {
+      alert(error instanceof Error ? error.message : 'Could not prepare download.');
+    } finally {
+      setDownloadingId(null);
+    }
+  }
+
+  const filteredMedia = result?.media || [];
+  const total = result?.counts ? result.counts.photo + result.counts.video : filteredMedia.length;
 
   return (
     <div style={{ minHeight: '100vh', background: 'var(--color-white)' }}>
@@ -158,12 +162,14 @@ export default function MyPhotosPage() {
           <button
             className="btn btn-ghost"
             style={{ marginBottom: 24 }}
+            disabled={loading}
             onClick={() => { setResult(null); setFilter('all'); }}
           >
             ← Search Again
           </button>
 
-          {!result.found || result.media.length === 0 ? (
+          {error && <p className="error-text" role="alert">{error}</p>}
+          {!result.found || total === 0 ? (
             <div className="empty-state" style={{ maxWidth: 480, margin: '60px auto' }}>
               <div className="empty-state-icon">
                 <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
@@ -189,11 +195,12 @@ export default function MyPhotosPage() {
               {/* Filter tabs */}
               <div style={{ display: 'flex', gap: 4, marginBottom: 24, borderBottom: '1px solid var(--color-light-grey)', paddingBottom: 0 }}>
                 {(['all', 'photo', 'video'] as const).map((f) => {
-                  const count = f === 'all' ? result.media.length : result.media.filter(m => m.type === f).length;
+                  const count = f === 'all' ? total : result.counts?.[f] ?? 0;
                   return (
                     <button
                       key={f}
-                      onClick={() => setFilter(f)}
+                      onClick={() => void lookup(f)}
+                      disabled={loading || filter === f || count === 0}
                       style={{
                         padding: '10px 20px',
                         fontFamily: 'var(--font-ui)',
@@ -233,13 +240,8 @@ export default function MyPhotosPage() {
                   >
                     {item.type === 'video' ? (
                       <>
-                        <video
-                          src={item.thumbnailUrl}
-                          style={{ width: '100%', height: '100%', objectFit: 'cover', opacity: 0.6 }}
-                          preload="metadata"
-                          muted
-                          playsInline
-                        />
+                        <MediaImage src={item.thumbnailUrl} alt="" loading="lazy"
+                          style={{ width: '100%', height: '100%', objectFit: 'cover', opacity: 0.6 }} />
                         <div style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', pointerEvents: 'none' }}>
                           <div style={{ width: 48, height: 48, background: 'rgba(255,255,255,0.2)', borderRadius: '50%', display: 'flex', alignItems: 'center', justifyContent: 'center', backdropFilter: 'blur(4px)' }}>
                             <svg width="20" height="20" viewBox="0 0 24 24" fill="white"><polygon points="5 3 19 12 5 21 5 3" /></svg>
@@ -248,7 +250,7 @@ export default function MyPhotosPage() {
                         <span className="badge badge-video" style={{ position: 'absolute', top: 8, left: 8, zIndex: 2, fontSize: '0.65rem' }}>Video</span>
                       </>
                     ) : (
-                      <img src={item.thumbnailUrl} alt={item.originalFileName} style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} loading="lazy" />
+                      <MediaImage src={item.thumbnailUrl} alt={item.originalFileName} style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} loading="lazy" />
                     )}
 
                     {/* Download overlay */}
@@ -273,6 +275,12 @@ export default function MyPhotosPage() {
                   </div>
                 ))}
               </div>
+              {result.next && (
+                <button type="button" className="btn btn-outline" style={{ marginTop: 20 }}
+                  disabled={loading} onClick={() => void lookup(filter, result.next || undefined)}>
+                  {loading ? 'Loading…' : 'Load More'}
+                </button>
+              )}
             </>
           )}
         </div>
@@ -297,11 +305,10 @@ export default function MyPhotosPage() {
           )}
 
           <div onClick={e => e.stopPropagation()} style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 16 }}>
-            {filteredMedia[lightboxIdx].type === 'video' ? (
-              <video src={filteredMedia[lightboxIdx].viewUrl || filteredMedia[lightboxIdx].thumbnailUrl} controls autoPlay style={{ maxWidth: '90vw', maxHeight: '78vh', borderRadius: 8 }} />
-            ) : (
-              <img src={filteredMedia[lightboxIdx].viewUrl || filteredMedia[lightboxIdx].thumbnailUrl} alt={filteredMedia[lightboxIdx].originalFileName} className="lightbox-img" />
-            )}
+            <MediaPreview key={filteredMedia[lightboxIdx]._id} id={filteredMedia[lightboxIdx]._id}
+              type={filteredMedia[lightboxIdx].type} url={filteredMedia[lightboxIdx].viewUrl}
+              name={filteredMedia[lightboxIdx].originalFileName}
+              style={{ maxWidth: '90vw', maxHeight: '78vh', borderRadius: 8 }} />
             <button
               className="btn"
               style={{

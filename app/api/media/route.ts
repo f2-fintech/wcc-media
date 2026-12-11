@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import connectDB from '@/lib/mongodb/connect';
 import Media from '@/models/Media';
 import { requireAdminAuth } from '@/lib/auth/auth';
-import { getPresignedDownloadUrl } from '@/lib/s3/s3.service';
+import { mediaAssets } from '@/lib/media/assets';
 
 // GET /api/media?eventId=xxx&editionId=xxx&attendeeId=xxx&type=photo&page=1&limit=24&search=xxx
 export async function GET(request: NextRequest) {
@@ -14,6 +14,7 @@ export async function GET(request: NextRequest) {
   const editionId = searchParams.get('editionId');
   const attendeeId = searchParams.get('attendeeId');
   const type = searchParams.get('type');
+  const search = searchParams.get('search')?.trim().slice(0, 100);
   const page = Math.max(1, parseInt(searchParams.get('page') || '1'));
   const limit = Math.min(100, parseInt(searchParams.get('limit') || '24'));
 
@@ -25,6 +26,7 @@ export async function GET(request: NextRequest) {
     if (editionId) query.editionId = editionId;
     if (attendeeId) query.attendeeId = attendeeId;
     if (type && (type === 'photo' || type === 'video')) query.type = type;
+    if (search) query.originalFileName = { $regex: search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' };
 
     const [mediaItems, total] = await Promise.all([
       Media.find(query)
@@ -40,10 +42,7 @@ export async function GET(request: NextRequest) {
     // Generate presigned thumbnail URLs
     const mediaWithUrls = await Promise.all(
       mediaItems.map(async (item) => {
-        const thumbnailUrl = item.thumbnailKey
-          ? await getPresignedDownloadUrl(item.thumbnailKey, 3600)
-          : await getPresignedDownloadUrl(item.s3Key, 3600);
-        return { ...item, thumbnailUrl };
+        return { ...item, ...await mediaAssets(item, true) };
       })
     );
 

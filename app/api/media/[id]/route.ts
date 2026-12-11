@@ -2,7 +2,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import connectDB from '@/lib/mongodb/connect';
 import Media from '@/models/Media';
 import { requireAdminAuth } from '@/lib/auth/auth';
-import { deleteS3Object, getPresignedDownloadUrl } from '@/lib/s3/s3.service';
+import { getPresignedDownloadUrl } from '@/lib/s3/s3.service';
+import { removeStoredMedia } from '@/lib/media/delete';
 
 // GET /api/media/[id] - get a single media item with presigned URL
 export async function GET(
@@ -25,9 +26,9 @@ export async function GET(
       return NextResponse.json({ error: 'Media not found.' }, { status: 404 });
     }
 
-    const viewUrl = await getPresignedDownloadUrl(item.s3Key, 3600);
+    const viewUrl = await getPresignedDownloadUrl(item.s3Key, 3600, item.s3Bucket);
     const thumbnailUrl = item.thumbnailKey
-      ? await getPresignedDownloadUrl(item.thumbnailKey, 3600)
+      ? await getPresignedDownloadUrl(item.thumbnailKey, 3600, item.s3Bucket)
       : viewUrl;
 
     return NextResponse.json({ media: { ...item, viewUrl, thumbnailUrl } });
@@ -54,12 +55,7 @@ export async function DELETE(
       return NextResponse.json({ error: 'Media not found.' }, { status: 404 });
     }
 
-    // Delete from S3
-    await deleteS3Object(item.s3Key);
-    if (item.thumbnailKey) {
-      await deleteS3Object(item.thumbnailKey).catch(() => {}); // best effort
-    }
-
+    await removeStoredMedia(item);
     await item.deleteOne();
     return NextResponse.json({ success: true });
   } catch (error) {
