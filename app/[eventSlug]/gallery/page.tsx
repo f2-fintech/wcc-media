@@ -58,7 +58,7 @@ export default function GalleryPage() {
   const [hasMore, setHasMore] = useState(false);
   const [selectedAttendee, setSelectedAttendee] = useState('');
   const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
-  const [error, setError] = useState('');
+  const [error, setError] = useState<{ message: string; notFound?: boolean } | null>(null);
   const [downloadingZip, setDownloadingZip] = useState(false);
   const [showPinModal, setShowPinModal] = useState(false);
   const [pinInput, setPinInput] = useState('');
@@ -86,6 +86,7 @@ export default function GalleryPage() {
     const controller = new AbortController();
     abortControllerRef.current = controller;
 
+    setError(null);
     if (!append) setLoading(true);
     else setLoadingMore(true);
 
@@ -97,8 +98,17 @@ export default function GalleryPage() {
       const res = await fetch(`/api/public/gallery/${eventSlug}?${queryParams}`, {
         signal: controller.signal,
       });
+      if (!res.ok) {
+        const detail = await res.json().catch(() => null);
+        if (!controller.signal.aborted) {
+          setError({
+            message: detail?.error || 'Please try again in a moment.',
+            notFound: res.status === 404,
+          });
+        }
+        return;
+      }
       const data = await res.json();
-      if (!res.ok) { setError(data.error || 'Gallery not found.'); return; }
       if (!append) {
         setEvent(data.event);
         setEditions(data.editions || []);
@@ -118,7 +128,7 @@ export default function GalleryPage() {
       setHasMore(pageNum < data.pagination.pages);
     } catch {
       if (controller.signal.aborted) return;
-      setError('Failed to load gallery.');
+      setError({ message: 'Please try again in a moment.' });
     } finally {
       if (!controller.signal.aborted) {
         setLoading(false);
@@ -248,8 +258,16 @@ export default function GalleryPage() {
     return (
       <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: 'var(--font-ui)' }}>
         <div style={{ textAlign: 'center' }}>
-          <h1 style={{ fontSize: '2rem', fontFamily: 'var(--font-display)', marginBottom: 8 }}>Event Not Found</h1>
-          <p style={{ color: 'var(--color-dark-grey)' }}>{error}</p>
+          <h1 style={{ fontSize: '2rem', fontFamily: 'var(--font-display)', marginBottom: 8 }}>
+            {error.notFound ? 'Event Not Found' : 'Gallery Temporarily Unavailable'}
+          </h1>
+          <p style={{ color: 'var(--color-dark-grey)' }}>{error.message}</p>
+          {!error.notFound && (
+            <button type="button" className="btn btn-outline" style={{ marginTop: 16 }} onClick={() => {
+              setPage(1);
+              void load(1, selectedAttendee, selectedEditionId);
+            }}>Try Again</button>
+          )}
         </div>
       </div>
     );

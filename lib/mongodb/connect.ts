@@ -6,12 +6,6 @@ try {
   dns.setDefaultResultOrder('ipv4first');
 } catch {}
 
-const MONGODB_URI = process.env.MONGODB_URI!;
-
-if (!MONGODB_URI) {
-  throw new Error('Please define the MONGODB_URI environment variable inside .env.local');
-}
-
 interface MongooseCache {
   conn: typeof mongoose | null;
   promise: Promise<typeof mongoose> | null;
@@ -32,6 +26,11 @@ async function connectDB(): Promise<typeof mongoose> {
   }
 
   if (!cached.promise || (cached.conn && cached.conn.connection.readyState === 0)) {
+    const uri = process.env.MONGODB_URI?.trim();
+    if (!uri) {
+      throw new Error('MONGODB_URI is missing from the server runtime.');
+    }
+
     const opts: mongoose.ConnectOptions = {
       bufferCommands: false,
       serverSelectionTimeoutMS: 8000, // Timeout after 8s instead of hanging 30s
@@ -41,7 +40,7 @@ async function connectDB(): Promise<typeof mongoose> {
       family: 4, // Force IPv4 to prevent Windows/Node IPv6 DNS timeouts
     };
 
-    cached.promise = mongoose.connect(MONGODB_URI, opts).then((instance) => {
+    cached.promise = mongoose.connect(uri, opts).then((instance) => {
       return instance;
     });
   }

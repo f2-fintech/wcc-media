@@ -13,18 +13,27 @@ export async function GET(
   request: NextRequest,
   { params }: { params: Promise<{ eventSlug: string }> }
 ) {
-  await connectDB();
   const { eventSlug } = await params;
 
   const { searchParams } = new URL(request.url);
   const requestedEdition = searchParams.get('editionId') || searchParams.get('edition');
   const attendeeId = searchParams.get('attendeeId');
   const type = searchParams.get('type');
-    const page = Math.max(1, parseInt(searchParams.get('page') || '1', 10) || 1);
-    const limit = Math.max(1, Math.min(48, parseInt(searchParams.get('limit') || '24', 10) || 24));
-    if (attendeeId && !isObjectIdOrHexString(attendeeId)) {
-      return NextResponse.json({ error: 'Invalid album.' }, { status: 400 });
-    }
+  const page = Math.max(1, parseInt(searchParams.get('page') || '1', 10) || 1);
+  const limit = Math.max(1, Math.min(48, parseInt(searchParams.get('limit') || '24', 10) || 24));
+  if (attendeeId && !isObjectIdOrHexString(attendeeId)) {
+    return NextResponse.json({ error: 'Invalid album.' }, { status: 400 });
+  }
+
+  try {
+    await connectDB();
+  } catch (error) {
+    console.error('Gallery database connection failed:', error);
+    return NextResponse.json({ error: 'Gallery is temporarily unavailable.' }, {
+      status: 503,
+      headers: { 'Cache-Control': 'private, no-store' },
+    });
+  }
 
   try {
     const event = await Event.findOne({
