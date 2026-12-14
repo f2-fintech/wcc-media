@@ -34,8 +34,13 @@ export interface UploadTarget {
   attendeeId: string;
 }
 
+export interface PreviewUploadUrls {
+  grid: string;
+  preview?: string;
+}
+
 export type UploadResult =
   | { id: string; error: string }
-  | { id: string; complete: true }
+  | { id: string; complete: true; previewUploads?: PreviewUploadUrls }
   | { id: string; url: string }
   | { id: string; uploadedParts: number[] };

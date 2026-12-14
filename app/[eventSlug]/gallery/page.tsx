@@ -15,6 +15,8 @@ interface MediaItem {
   type: 'photo' | 'video';
   thumbnailUrl?: string;
   viewUrl?: string;
+  fallbackThumbnailUrl?: string;
+  fallbackViewUrl?: string;
   originalFileName: string;
   mimeType: string;
 }
@@ -592,7 +594,7 @@ export default function GalleryPage() {
               >
                 {item.type === 'video' ? (
                   <div style={{ position: 'relative', aspectRatio: '16/9', background: 'var(--color-near-black)' }}>
-                    <MediaImage src={item.thumbnailUrl} alt="" loading="lazy"
+                    <MediaImage src={item.thumbnailUrl} fallbackUrl={item.fallbackThumbnailUrl} alt="" loading="lazy"
                       style={{ width: '100%', height: '100%', objectFit: 'cover', opacity: 0.6 }} />
                     <div style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                       <div style={{ width: 48, height: 48, background: 'rgba(255,255,255,0.2)', borderRadius: '50%', display: 'flex', alignItems: 'center', justifyContent: 'center', backdropFilter: 'blur(4px)' }}>
@@ -604,7 +606,7 @@ export default function GalleryPage() {
                   </div>
                 ) : (
                   <div style={{ aspectRatio: '4/3', background: 'var(--color-cream)' }}>
-                    <MediaImage src={item.thumbnailUrl} alt={item.originalFileName} loading="lazy"
+                    <MediaImage src={item.thumbnailUrl} fallbackUrl={item.fallbackThumbnailUrl} alt={item.originalFileName} loading="lazy"
                       style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} />
                   </div>
                 )}
@@ -724,6 +726,7 @@ export default function GalleryPage() {
           >
             <MediaPreview key={media[lightboxIdx]._id} id={media[lightboxIdx]._id}
               type={media[lightboxIdx].type} url={media[lightboxIdx].viewUrl}
+              fallbackUrl={media[lightboxIdx].fallbackViewUrl} posterUrl={media[lightboxIdx].thumbnailUrl}
               name={media[lightboxIdx].originalFileName}
               style={{ maxWidth: '90vw', maxHeight: '72vh', borderRadius: 8 }} />
 

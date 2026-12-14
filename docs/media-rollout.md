@@ -65,7 +65,17 @@ The worker reads private S3 originals, writes 640 px WebP thumbnails and 1600 px
    ```
 
    The one-off task queues existing originals. The service builds the previews. Check CloudWatch and the dead-letter queue before enabling previews. To process other source buckets, give the worker IAM access to those buckets and pass their bucket names to the backfill command.
-7. In Vercel, set `MEDIA_PREVIEWS_ENABLED=1` after the previews are in S3, and `MEDIA_ARCHIVES_ENABLED=1` after the archive notifications and worker are ready. Redeploy. With the archive flag unset, the browser can package albums up to **100 files and 64 MB** directly from S3. Larger ZIPs use the worker. Review Vercel **Observability → Fast Data Transfer** and the browser Network panel after rollout. [Vercel transfer metrics](https://vercel.com/docs/observability/insights#fast-data-transfer)
+7. Photo previews and video posters are enabled by default. Set `MEDIA_PREVIEWS_ENABLED=0` in the hosting environment only if you need to disable them temporarily. In Amplify, set `MEDIA_ARCHIVES_ENABLED=1` after the archive notifications and worker are ready. With the archive flag unset, the browser can package albums up to **100 files and 64 MB** directly from S3. Larger ZIPs use the worker.
+
+### Generate previews from a workstation
+
+New uploads generate previews in the admin browser for formats it can decode. For existing files and browser-unsupported formats, use the worker or run the backfill locally with FFmpeg on your PATH and the project's S3 and MongoDB variables in `.env.local`.
+
+```powershell
+node --env-file=.env.local scripts/backfill-media-previews.mjs --event nexus-founders
+```
+
+The script processes active editions first, skips existing previews, and adds only WebP derivatives under `whitecoat-previews/v1/`. It reads the originals and MongoDB metadata. This command can be rerun after a partial job. Use `--first-edition` to process only the default edition.
 
 ## 3. Reconcile old broken album entries
 

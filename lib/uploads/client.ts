@@ -1,4 +1,5 @@
-import { PART_SIZE, PART_URL_WINDOW, SESSION_MS, UPLOAD_WINDOW, uploadFormat, type UploadResult, type UploadTarget } from './protocol';
+import { PART_SIZE, PART_URL_WINDOW, SESSION_MS, UPLOAD_WINDOW, uploadFormat, type PreviewUploadUrls, type UploadResult, type UploadTarget } from './protocol';
+import { renderUploadPreviews } from './previews-client';
 
 interface UploadFile {
   id: string;
@@ -181,10 +182,37 @@ function batch<Input>(send: (items: Input[]) => Promise<UploadResult[]>, getId: 
 
 export function createUploader(signal: AbortSignal) {
   const presigners = new Map<string, (item: UploadFile) => Promise<UploadResult>>();
+  let previewQueue = Promise.resolve();
   const confirm = batch<string>(
     async ids => (await post<{ results: UploadResult[] }>('/api/uploads/session', { action: 'complete', ids }, signal)).results,
     id => id,
   );
+
+  async function uploadPreviews(file: File, photo: boolean, urls?: PreviewUploadUrls) {
+    if (!urls) return;
+    // Decode one original at a time to keep large batches from exhausting browser memory.
+    const rendered = previewQueue.then(() => renderUploadPreviews(file, photo, signal));
+    previewQueue = rendered.then(() => {}, () => {});
+    try {
+      const variants = await rendered;
+      const previewSignal = AbortSignal.any([signal, AbortSignal.timeout(25_000)]);
+      async function upload(url: string, data: Blob) {
+        await retry(async () => {
+          try {
+            await put(url, data, { 'Content-Type': 'image/webp', 'If-None-Match': '*' }, () => {}, previewSignal);
+          } catch (error) {
+            if (!(error instanceof RequestError && error.status === 412)) throw error;
+          }
+        }, previewSignal);
+      }
+      await Promise.all([
+        upload(urls.grid, variants.grid),
+        urls.preview && variants.preview ? upload(urls.preview, variants.preview) : undefined,
+      ]);
+    } catch {
+      // The verified original is already published. The S3 worker or backfill can create a missing preview.
+    }
+  }
 
   return async ({ id, file, target, recover }: UploadFile, onProgress: (percent: number) => void, confirming: () => void) => {
     const format = uploadFormat(file.name, file.type, file.size);
@@ -204,7 +232,10 @@ export function createUploader(signal: AbortSignal) {
     for (let attempt = 0; ; attempt++) {
       const prepared = await send({ id, file, target, recover: recover || attempt > 0 });
       if ('error' in prepared) throw new Error(prepared.error);
-      if ('complete' in prepared) return;
+      if ('complete' in prepared) {
+        await uploadPreviews(file, format.type === 'photo', prepared.previewUploads);
+        return;
+      }
 
       try {
         if ('url' in prepared) {
@@ -251,6 +282,7 @@ export function createUploader(signal: AbortSignal) {
       confirming();
       const result = await confirm(id);
       if ('error' in result) throw new Error(result.error);
+      if ('complete' in result) await uploadPreviews(file, format.type === 'photo', result.previewUploads);
       return;
     }
   };

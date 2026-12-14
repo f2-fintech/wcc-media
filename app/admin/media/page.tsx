@@ -20,6 +20,8 @@ interface MediaItem {
   mimeType: string;
   thumbnailUrl?: string;
   viewUrl?: string;
+  fallbackThumbnailUrl?: string;
+  fallbackViewUrl?: string;
   createdAt: string;
   attendeeId: { _id?: string; name: string; email: string } | null;
   editionId: { name: string } | null;
@@ -637,12 +639,12 @@ function MediaPageInner() {
                 </div>
 
                 {/* Thumbnail */}
-                {item.type === 'video' && item.thumbnailUrl ? (
+                {item.type === 'video' ? (
                   <div
                     style={{ position: 'relative', width: '100%', height: '100%', background: 'var(--color-near-black)', cursor: 'pointer' }}
                     onClick={() => setPreviewMedia(item)}
                   >
-                    <MediaImage src={item.thumbnailUrl} alt="" loading="lazy"
+                    <MediaImage src={item.thumbnailUrl} fallbackUrl={item.fallbackThumbnailUrl} alt="" loading="lazy"
                       style={{ width: '100%', height: '100%', objectFit: 'cover', opacity: 0.6 }} />
                     <div style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                       <div style={{ width: 40, height: 40, background: 'rgba(255,255,255,0.2)', borderRadius: '50%', display: 'flex', alignItems: 'center', justifyContent: 'center', backdropFilter: 'blur(4px)' }}>
@@ -655,6 +657,7 @@ function MediaPageInner() {
                 ) : item.thumbnailUrl ? (
                   <MediaImage
                     src={item.thumbnailUrl}
+                    fallbackUrl={item.fallbackThumbnailUrl}
                     alt={item.originalFileName}
                     loading="lazy"
                     style={{ width: '100%', height: '100%', objectFit: 'cover' }}
@@ -748,9 +751,11 @@ function MediaPageInner() {
           <button className="lightbox-close" onClick={() => setPreviewMedia(null)}>✕</button>
           <div onClick={e => e.stopPropagation()}>
             {previewMedia.type === 'video' ? (
-              <video src={previewMedia.viewUrl} controls style={{ maxWidth: '90vw', maxHeight: '80vh', borderRadius: 8 }} />
+              <video src={previewMedia.viewUrl} poster={previewMedia.thumbnailUrl} controls autoPlay playsInline
+                style={{ maxWidth: '90vw', maxHeight: '80vh', borderRadius: 8 }} />
             ) : (
               <MediaImage src={previewMedia.viewUrl || previewMedia.thumbnailUrl}
+                fallbackUrl={previewMedia.fallbackViewUrl || previewMedia.fallbackThumbnailUrl}
                 alt={previewMedia.originalFileName} className="lightbox-img" />
             )}
             <p style={{ textAlign: 'center', color: 'rgba(255,255,255,0.6)', fontFamily: 'var(--font-ui)', fontSize: '0.8rem', marginTop: 12 }}>

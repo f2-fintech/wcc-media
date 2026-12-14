@@ -9,6 +9,7 @@ import {
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { Types } from 'mongoose';
 import s3, { buildS3Url, headS3Object } from '@/lib/s3/s3.service';
+import { mediaPreviewsEnabled, previewKeys } from '@/lib/media/assets';
 import Media from '@/models/Media';
 import Attendee from '@/models/Attendee';
 import UploadSession, { type UploadSessionData } from '@/models/UploadSession';
@@ -44,6 +45,23 @@ function storageStatus(error: unknown) {
   return (error as { $metadata?: { httpStatusCode?: number } } | null)?.$metadata?.httpStatusCode;
 }
 
+async function completed(session: UploadSessionData): Promise<UploadResult> {
+  const result = { id: session._id, complete: true } as const;
+  if (!mediaPreviewsEnabled()) return result;
+  const keys = previewKeys(session.key);
+  const sign = (key: string) => getSignedUrl(s3, new PutObjectCommand({
+    Bucket: session.bucket, Key: key, ContentType: 'image/webp', IfNoneMatch: '*',
+  }), { expiresIn: 900, signableHeaders: new Set(['content-type', 'if-none-match']) });
+
+  try {
+    const [grid, preview] = await Promise.all([sign(keys.grid), session.type === 'photo' ? sign(keys.preview) : undefined]);
+    return { ...result, previewUploads: { grid, preview } };
+  } catch (error) {
+    console.error('Could not prepare preview uploads', session._id, error);
+    return result;
+  }
+}
+
 async function publish(session: UploadSessionData): Promise<UploadResult> {
   const info = await headS3Object(session.key, session.bucket);
   if (info.ContentLength !== session.size || info.ContentType !== session.mimeType) {
@@ -69,7 +87,7 @@ async function publish(session: UploadSessionData): Promise<UploadResult> {
       || !await Media.exists({ _id: session.mediaId, s3Key: session.key })) throw error;
   }
   await UploadSession.updateOne({ _id: session._id }, { $set: { completedAt: new Date() } });
-  return { id: session._id, complete: true };
+  return completed(session);
 }
 
 async function startMultipart(session: UploadSessionData) {
@@ -91,7 +109,7 @@ async function startMultipart(session: UploadSessionData) {
 }
 
 export async function prepareUpload(session: UploadSessionData, recover: boolean): Promise<UploadResult> {
-  if (session.completedAt) return { id: session._id, complete: true };
+  if (session.completedAt) return completed(session);
   if (recover || session.multipartId) {
     try {
       return await publish(session);
@@ -126,7 +144,7 @@ export async function prepareUpload(session: UploadSessionData, recover: boolean
   }
 
   const current = await startMultipart(session);
-  return current.completedAt ? { id: session._id, complete: true } : { id: session._id, uploadedParts: [] };
+  return current.completedAt ? completed(current) : { id: session._id, uploadedParts: [] };
 }
 
 function partLength(size: number, number: number) {
@@ -143,7 +161,7 @@ export async function signParts(session: UploadSessionData, numbers: number[]) {
 }
 
 export async function finishUpload(session: UploadSessionData): Promise<UploadResult> {
-  if (session.completedAt) return { id: session._id, complete: true };
+  if (session.completedAt) return completed(session);
 
   if (session.size >= MULTIPART_THRESHOLD && session.multipartId) {
     try {

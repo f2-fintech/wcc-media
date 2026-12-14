@@ -4,10 +4,12 @@ import { useState, type CSSProperties } from 'react';
 import MediaImage from '@/components/MediaImage';
 import { fetchMediaLink } from '@/lib/media/download-client';
 
-export default function MediaPreview({ id, type, url, name, style }: {
+export default function MediaPreview({ id, type, url, fallbackUrl, posterUrl, name, style }: {
   id: string;
   type: 'photo' | 'video';
   url?: string;
+  fallbackUrl?: string;
+  posterUrl?: string;
   name: string;
   style?: CSSProperties;
 }) {
@@ -19,9 +21,10 @@ export default function MediaPreview({ id, type, url, name, style }: {
 
   if (source && source !== failedUrl) {
     return type === 'video' ? (
-      <video src={source} controls autoPlay playsInline style={style} onError={() => setFailedUrl(source)} />
+      <video src={source} poster={posterUrl} controls autoPlay playsInline style={style} onError={() => setFailedUrl(source)} />
     ) : (
-      <MediaImage src={source} alt={name} className="lightbox-img" style={style} onError={() => setFailedUrl(source)} />
+      <MediaImage src={source} fallbackUrl={fallbackUrl} alt={name} className="lightbox-img"
+        style={style} onError={() => setFailedUrl(source)} />
     );
   }
 

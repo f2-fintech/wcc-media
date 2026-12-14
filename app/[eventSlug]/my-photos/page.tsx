@@ -12,6 +12,8 @@ interface MediaItem {
   type: 'photo' | 'video';
   viewUrl?: string;
   thumbnailUrl?: string;
+  fallbackThumbnailUrl?: string;
+  fallbackViewUrl?: string;
   originalFileName: string;
   size: number;
   createdAt: string;
@@ -240,7 +242,7 @@ export default function MyPhotosPage() {
                   >
                     {item.type === 'video' ? (
                       <>
-                        <MediaImage src={item.thumbnailUrl} alt="" loading="lazy"
+                        <MediaImage src={item.thumbnailUrl} fallbackUrl={item.fallbackThumbnailUrl} alt="" loading="lazy"
                           style={{ width: '100%', height: '100%', objectFit: 'cover', opacity: 0.6 }} />
                         <div style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', pointerEvents: 'none' }}>
                           <div style={{ width: 48, height: 48, background: 'rgba(255,255,255,0.2)', borderRadius: '50%', display: 'flex', alignItems: 'center', justifyContent: 'center', backdropFilter: 'blur(4px)' }}>
@@ -250,7 +252,8 @@ export default function MyPhotosPage() {
                         <span className="badge badge-video" style={{ position: 'absolute', top: 8, left: 8, zIndex: 2, fontSize: '0.65rem' }}>Video</span>
                       </>
                     ) : (
-                      <MediaImage src={item.thumbnailUrl} alt={item.originalFileName} style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} loading="lazy" />
+                      <MediaImage src={item.thumbnailUrl} fallbackUrl={item.fallbackThumbnailUrl} alt={item.originalFileName}
+                        style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} loading="lazy" />
                     )}
 
                     {/* Download overlay */}
@@ -307,6 +310,7 @@ export default function MyPhotosPage() {
           <div onClick={e => e.stopPropagation()} style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 16 }}>
             <MediaPreview key={filteredMedia[lightboxIdx]._id} id={filteredMedia[lightboxIdx]._id}
               type={filteredMedia[lightboxIdx].type} url={filteredMedia[lightboxIdx].viewUrl}
+              fallbackUrl={filteredMedia[lightboxIdx].fallbackViewUrl} posterUrl={filteredMedia[lightboxIdx].thumbnailUrl}
               name={filteredMedia[lightboxIdx].originalFileName}
               style={{ maxWidth: '90vw', maxHeight: '78vh', borderRadius: 8 }} />
             <button
